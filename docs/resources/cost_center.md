@@ -36,6 +36,19 @@ resource "aigateway_cost_center" "customer_a" {
     allowed_providers = ["azure-openai-eu"]
   }
 
+  # Gateway >= 1.26.1: members of these groups become members of this cost
+  # center. Lower priority wins when a person is in several groups.
+  member_groups = [
+    {
+      group_id = "3f2a9c1e-0b7d-4e5a-9c11-8a6d2f4b7e90" # Entra group object id
+      label    = "Customer A team"
+      priority = 10
+    },
+    {
+      group_id = "/customer-a-admins" # OIDC group name, case kept
+    },
+  ]
+
   sub_limits = [
     {
       scope_type = "provider"
@@ -68,6 +81,7 @@ resource "aigateway_cost_center" "customer_a" {
 - `fallback_chain` (List of String) Ordered list of cost center (budget) ids to fall back to when this center is exhausted.
 - `is_org` (Boolean) Mark as the org-level cost center.
 - `model_access` (Attribute) Models and providers the people booked on this cost center may use (gateway >= 1.17.2). A model is granted when its id or its provider id is listed. List at least one model or provider; `terraform plan` fails on an empty allowlist. Omitted = Terraform does not manage it: nothing is sent and nothing is read back, so a list set in the dashboard stays. Removing the block does NOT clear a list on the gateway; clear it in the dashboard. (see [below for nested schema](#nestedatt--model_access))
+- `member_groups` (Attributes List) Groups whose members become members of this cost center (gateway >= 1.26.1; writing needs a role with Costs write). A group is an Entra group object id or an OIDC group name. At most 50 entries, no group twice. Omitted = Terraform does not manage the groups: nothing is sent and nothing is read back, so groups set in the dashboard stay; removing the attribute later does NOT clear them on the gateway. `member_groups = []` is managed and empty: it clears every group. When set, Terraform is authoritative for every field of every entry. The gateway stores a group id trimmed, and a GUID lowercased; the spelling in your configuration is kept in state. The Org cost center, the unknown-spend cost center and agent cost centers take no groups (the gateway answers 400). (see [below for nested schema](#nestedatt--member_groups))
 - `monthly_cap` (String) Monthly cap as a decimal string (e.g. "500.00"); omit for unlimited (attribution-only).
 - `sub_limits` (Block List) Fine-grained caps within this budget, scoped to a provider/model/alias/router. Reconciled against the gateway sub-limit sub-resources on every apply. (see [below for nested schema](#nestedblock--sub_limits))
 - `weekly_cap` (String) Weekly cap as a decimal string. "0" blocks, a positive number caps, omit/null = unlimited (clearable). Must satisfy daily <= weekly <= monthly when set.
@@ -77,6 +91,18 @@ resource "aigateway_cost_center" "customer_a" {
 - `currency` (String) ISO 4217 currency code. Defaults to USD.
 - `id` (String) Server-assigned cost center (budget) uuid.
 - `mode` (String) Budget mode: pool (one shared counter) | per_user (a counter per member). Defaults to pool.
+
+<a id="nestedatt--member_groups"></a>
+### Nested Schema for `member_groups`
+
+Required:
+
+- `group_id` (String) Entra group object id (GUID) or OIDC group name/path (e.g. `/cenodia-owners`, case kept). At most 256 characters, no leading or trailing whitespace.
+
+Optional:
+
+- `label` (String) Display label, at most 200 characters. Omitted = no label (a label set in the dashboard is cleared).
+- `priority` (Number) 1 to 1000, default 100. When a person is in several of the groups, the lowest number wins.
 
 <a id="nestedatt--model_access"></a>
 ### Nested Schema for `model_access`

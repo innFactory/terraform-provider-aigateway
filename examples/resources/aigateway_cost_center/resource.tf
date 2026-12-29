@@ -21,6 +21,19 @@ resource "aigateway_cost_center" "customer_a" {
     allowed_providers = ["azure-openai-eu"]
   }
 
+  # Gateway >= 1.26.1: members of these groups become members of this cost
+  # center. Lower priority wins when a person is in several groups.
+  member_groups = [
+    {
+      group_id = "3f2a9c1e-0b7d-4e5a-9c11-8a6d2f4b7e90" # Entra group object id
+      label    = "Customer A team"
+      priority = 10
+    },
+    {
+      group_id = "/customer-a-admins" # OIDC group name, case kept
+    },
+  ]
+
   sub_limits = [
     {
       scope_type = "provider"

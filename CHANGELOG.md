@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.13.0
+
+- cost_center: `member_groups` (`group_id`, `label`, `priority`; gateway >= 1.26.1), the groups (Entra object ids or OIDC group names) whose members become members of the cost center. Omitted means Terraform does not manage it: nothing is sent and nothing is read back; removing it later does not clear the groups on the gateway. `member_groups = []` clears them. When set, Terraform owns every field (an omitted `label` clears a stored one, `priority` defaults to 100). The gateway lowercases a GUID; the spelling in the configuration is kept. Blank, over-long, duplicate or more than 50 groups and a priority outside 1..1000 fail `terraform plan`. A gateway older than 1.26.1 is reported with a clear error instead of an inconsistent-result error. Writing groups needs a role with Costs write; the Org, unknown-spend and agent cost centers take none.
+
 ## v0.12.0
 
 - cost_center: `model_access` (`allowed_models`, `allowed_providers`; gateway >= 1.17.2), the per-cost-center model allowlist. Omitted means Terraform does not manage it: nothing is sent and nothing is read back. An allowlist that lists nothing fails `terraform plan`. Removing the block does not clear the list on the gateway; clear it in the dashboard.
