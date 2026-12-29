@@ -80,8 +80,8 @@ resource "aigateway_cost_center" "customer_a" {
 - `description` (String) Free-form description.
 - `fallback_chain` (List of String) Ordered list of cost center (budget) ids to fall back to when this center is exhausted.
 - `is_org` (Boolean) Mark as the org-level cost center.
+- `member_groups` (Attributes List) Groups whose members become members of this cost center (gateway >= 1.26.1; writing needs a role with Costs write). A group is an Entra group object id or an OIDC group name. At most 50 entries, no group twice. Omitted = Terraform does not manage the groups: nothing is sent and nothing is read back, so groups set in the dashboard stay; removing the attribute later does NOT clear them on the gateway. `member_groups = []` is managed and empty: it clears every group. When set, Terraform is authoritative for every field of every entry. The gateway stores a group id trimmed, and a GUID lowercased; the spelling in your configuration is kept in state. The Org cost center, the unknown-spend cost center and agent cost centers take no groups (the gateway answers 400). Adding `member_groups` to an existing resource that was not imported replaces the groups the gateway holds, and the first plan shows only additions: run `terraform import` first or check the dashboard. (see [below for nested schema](#nestedatt--member_groups))
 - `model_access` (Attribute) Models and providers the people booked on this cost center may use (gateway >= 1.17.2). A model is granted when its id or its provider id is listed. List at least one model or provider; `terraform plan` fails on an empty allowlist. Omitted = Terraform does not manage it: nothing is sent and nothing is read back, so a list set in the dashboard stays. Removing the block does NOT clear a list on the gateway; clear it in the dashboard. (see [below for nested schema](#nestedatt--model_access))
-- `member_groups` (Attributes List) Groups whose members become members of this cost center (gateway >= 1.26.1; writing needs a role with Costs write). A group is an Entra group object id or an OIDC group name. At most 50 entries, no group twice. Omitted = Terraform does not manage the groups: nothing is sent and nothing is read back, so groups set in the dashboard stay; removing the attribute later does NOT clear them on the gateway. `member_groups = []` is managed and empty: it clears every group. When set, Terraform is authoritative for every field of every entry. The gateway stores a group id trimmed, and a GUID lowercased; the spelling in your configuration is kept in state. The Org cost center, the unknown-spend cost center and agent cost centers take no groups (the gateway answers 400). (see [below for nested schema](#nestedatt--member_groups))
 - `monthly_cap` (String) Monthly cap as a decimal string (e.g. "500.00"); omit for unlimited (attribution-only).
 - `sub_limits` (Block List) Fine-grained caps within this budget, scoped to a provider/model/alias/router. Reconciled against the gateway sub-limit sub-resources on every apply. (see [below for nested schema](#nestedblock--sub_limits))
 - `weekly_cap` (String) Weekly cap as a decimal string. "0" blocks, a positive number caps, omit/null = unlimited (clearable). Must satisfy daily <= weekly <= monthly when set.
@@ -101,7 +101,7 @@ Required:
 
 Optional:
 
-- `label` (String) Display label, at most 200 characters. Omitted = no label (a label set in the dashboard is cleared).
+- `label` (String) Display label, at most 200 characters, no leading or trailing whitespace (the gateway trims labels). Omitted = no label (a label set in the dashboard is cleared).
 - `priority` (Number) 1 to 1000, default 100. When a person is in several of the groups, the lowest number wins.
 
 <a id="nestedatt--model_access"></a>

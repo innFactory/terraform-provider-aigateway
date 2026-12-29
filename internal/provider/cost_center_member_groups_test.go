@@ -56,7 +56,8 @@ func (g *fakeGateway) handler(t *testing.T) http.HandlerFunc {
 					m := e.(map[string]any)
 					id := canonicalGroupID(m["groupId"].(string))
 					out := map[string]any{"groupId": id, "priority": m["priority"], "displayName": "Graph name"}
-					if l, _ := m["label"].(string); l != "" {
+					// Like the gateway: trim, then empty -> absent.
+					if l := strings.TrimSpace(m["label"].(string)); l != "" {
 						out["label"] = l
 					}
 					g.groups = append(g.groups, out)
@@ -264,8 +265,8 @@ func TestMemberGroupsFromAPIMatchesByID(t *testing.T) {
 	}
 }
 
-// displayName is answer-only: it must not influence state, even when a label
-// is absent.
+// displayName is answer-only: it is never sent, and an answer that carries it
+// leaves no trace in state (even for a group without a label).
 func TestCostCenterMemberGroupsIgnoresDisplayName(t *testing.T) {
 	gw := &fakeGateway{}
 	r := ccTestServer(t, gw.handler(t))
@@ -273,13 +274,19 @@ func TestCostCenterMemberGroupsIgnoresDisplayName(t *testing.T) {
 	if !got.MemberGroups[0].Label.IsNull() {
 		t.Errorf("label must stay null, got %v", got.MemberGroups[0].Label)
 	}
-	// The declared answer struct must not carry the field at all.
-	var a memberGroupAPI
-	if err := json.Unmarshal([]byte(`{"groupId":"g","priority":1,"displayName":"Graph"}`), &a); err != nil {
-		t.Fatal(err)
+	if _, uresp := doUpdate(t, r, got, got); len(uresp.MemberGroups) != 1 {
+		t.Fatalf("update: %+v", uresp.MemberGroups)
 	}
-	if b, _ := json.Marshal(a); strings.Contains(string(b), "Graph") {
-		t.Errorf("displayName leaked into the API struct: %s", b)
+	for _, body := range append(append([]map[string]any{}, gw.posts...), gw.patches...) {
+		b, _ := json.Marshal(body)
+		if strings.Contains(string(b), "displayName") {
+			t.Errorf("request body must not carry displayName: %s", b)
+		}
+	}
+	// The fake answers with displayName "Graph name"; a Read must not surface it.
+	rd := doRead(t, r, got)
+	if !rd.MemberGroups[0].Label.IsNull() {
+		t.Errorf("read must not turn displayName into a label, got %v", rd.MemberGroups[0].Label)
 	}
 }
 
@@ -296,14 +303,28 @@ func TestCostCenterMemberGroupsOldGateway(t *testing.T) {
 		t.Fatalf("create must fail with the version hint, got %v", resp.Diagnostics)
 	}
 	var kept costCenterResourceModel
-	resp.State.Get(context.Background(), &kept)
-	if kept.ID.ValueString() != "budget_1" {
-		t.Errorf("create must keep the created budget in state, got id %q", kept.ID.ValueString())
+	if d := resp.State.Get(context.Background(), &kept); d.HasError() {
+		t.Fatalf("saved state unreadable: %v", d)
+	}
+	if kept.ID.ValueString() != "budget_1" || kept.MemberGroups != nil {
+		t.Errorf("create must keep the created budget in state with member_groups null, got id %q groups %#v", kept.ID.ValueString(), kept.MemberGroups)
 	}
 
-	uresp, _ := doUpdate(t, r, ccGroupsModel(nil), plan)
+	// Update: the other fields were applied, so state records them; the groups
+	// stay as stored (null here), not what the old gateway ignored.
+	prior := ccGroupsModel(nil)
+	prior.Name = types.StringValue("before")
+	uplan := ccGroupsModel([]memberGroupModel{mg("g1", nil, 100)})
+	uresp, _ := doUpdate(t, r, prior, uplan)
 	if !uresp.Diagnostics.HasError() || !strings.Contains(uresp.Diagnostics.Errors()[0].Detail(), "gateway >= 1.26.1") {
 		t.Fatalf("update must fail with the version hint, got %v", uresp.Diagnostics)
+	}
+	var after costCenterResourceModel
+	if d := uresp.State.Get(context.Background(), &after); d.HasError() {
+		t.Fatalf("saved state unreadable: %v", d)
+	}
+	if after.Name.ValueString() != "cc" || after.MemberGroups != nil {
+		t.Errorf("update must record the applied fields and keep the stored groups, got name %q groups %#v", after.Name.ValueString(), after.MemberGroups)
 	}
 
 	// Managed empty on an old gateway is fine (nothing to echo).
@@ -342,6 +363,14 @@ func TestMemberGroupsValidate(t *testing.T) {
 		{"id 256 ok", []memberGroupModel{mg(strings.Repeat("a", 256), nil, 100)}, ""},
 		{"id too long", []memberGroupModel{mg(strings.Repeat("a", 257), nil, 100)}, "at most 256"},
 		{"label 200 ok", []memberGroupModel{mg("g", sp(strings.Repeat("a", 200)), 100)}, ""},
+		{"label leading whitespace", []memberGroupModel{mg("g", sp(" L"), 100)}, "label must not start or end with whitespace"},
+		{"label trailing whitespace", []memberGroupModel{mg("g", sp("L "), 100)}, "label must not start or end with whitespace"},
+		{"label whitespace only", []memberGroupModel{mg("g", sp("  "), 100)}, "label must not start or end with whitespace"},
+		{"empty label ok", []memberGroupModel{mg("g", sp(""), 100)}, ""},
+		{"label 150 non-ASCII runes ok", []memberGroupModel{mg("g", sp(strings.Repeat("ä", 150)), 100)}, ""},
+		{"label 201 runes", []memberGroupModel{mg("g", sp(strings.Repeat("ä", 201)), 100)}, "at most 200"},
+		{"id 200 non-ASCII runes ok", []memberGroupModel{mg(strings.Repeat("ä", 200), nil, 100)}, ""},
+		{"id 257 runes", []memberGroupModel{mg(strings.Repeat("ä", 257), nil, 100)}, "at most 256"},
 		{"label too long", []memberGroupModel{mg("g", sp(strings.Repeat("a", 201)), 100)}, "at most 200"},
 		{"duplicate", []memberGroupModel{mg("/a", nil, 100), mg("/a", nil, 100)}, "duplicates"},
 		{"duplicate GUID by case", []memberGroupModel{mg(guidUpper, nil, 100), mg(guidLower, nil, 100)}, "duplicates"},
@@ -381,5 +410,59 @@ func TestCostCenterValidateConfigMemberGroups(t *testing.T) {
 	(&costCenterResource{}).ValidateConfig(context.Background(), req, resp)
 	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "duplicates") {
 		t.Fatalf("expected a duplicate error, got %v", resp.Diagnostics)
+	}
+}
+
+// The gateway trims labels (and stores a blank one as absent). A label that
+// reaches apply untrimmed (e.g. known only at apply time) must not make the
+// result differ from the plan.
+func TestCostCenterMemberGroupsUntrimmedLabelAtApply(t *testing.T) {
+	gw := &fakeGateway{}
+	r := ccTestServer(t, gw.handler(t))
+	plan := ccGroupsModel([]memberGroupModel{mg("g1", sp(" Team "), 100), mg("g2", sp("   "), 100)})
+	resp, got := doCreate(t, r, plan)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("create: %v", resp.Diagnostics)
+	}
+	for i, want := range []string{" Team ", "   "} {
+		if !got.MemberGroups[i].Label.Equal(types.StringValue(want)) {
+			t.Errorf("entry %d label = %v, want the planned %q kept", i, got.MemberGroups[i].Label, want)
+		}
+	}
+}
+
+// Read sees the gateway change a priority and a label of a managed group.
+func TestCostCenterMemberGroupsReadShowsDrift(t *testing.T) {
+	gw := &fakeGateway{groups: []map[string]any{{"groupId": "g1", "priority": float64(7), "label": "Changed"}}}
+	r := ccTestServer(t, gw.handler(t))
+	got := doRead(t, r, ccGroupsModel([]memberGroupModel{mg("g1", sp("Old"), 100)}))
+	g := got.MemberGroups[0]
+	if !g.Label.Equal(types.StringValue("Changed")) || !g.Priority.Equal(types.Int64Value(7)) {
+		t.Errorf("read must reflect the drifted label and priority, got %+v", g)
+	}
+}
+
+// import leaves member_groups empty-but-managed so the next Read reflects the
+// gateway's groups instead of leaving them invisible.
+func TestCostCenterImportThenReadReflectsGroups(t *testing.T) {
+	gw := &fakeGateway{groups: []map[string]any{{"groupId": "/dash", "priority": float64(5), "label": "D"}}}
+	r := ccTestServer(t, gw.handler(t))
+	st := tfsdk.State{Schema: ccTestSchema(t).Schema}
+	st.Raw = ccState(t, costCenterResourceModel{FallbackChain: types.ListNull(types.StringType)}).Raw // all-null object
+	iresp := &resource.ImportStateResponse{State: st}
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: "budget_1"}, iresp)
+	if iresp.Diagnostics.HasError() {
+		t.Fatalf("import: %v", iresp.Diagnostics)
+	}
+	var imported costCenterResourceModel
+	if d := iresp.State.Get(context.Background(), &imported); d.HasError() {
+		t.Fatalf("get imported: %v", d)
+	}
+	if imported.MemberGroups == nil || len(imported.MemberGroups) != 0 {
+		t.Fatalf("import must set member_groups to an empty list, got %#v", imported.MemberGroups)
+	}
+	got := doRead(t, r, imported)
+	if len(got.MemberGroups) != 1 || got.MemberGroups[0].GroupID.ValueString() != "/dash" {
+		t.Errorf("read after import must reflect the gateway's groups, got %+v", got.MemberGroups)
 	}
 }

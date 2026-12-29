@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -95,7 +96,7 @@ func validateMemberGroups(ctx context.Context, list types.List) []string {
 				msgs = append(msgs, fmt.Sprintf("member_groups[%d].group_id must not be blank", i))
 			case id != strings.TrimSpace(id):
 				msgs = append(msgs, fmt.Sprintf("member_groups[%d].group_id must not start or end with whitespace", i))
-			case len(id) > memberGroupIDMaxLen:
+			case utf8.RuneCountInString(id) > memberGroupIDMaxLen:
 				msgs = append(msgs, fmt.Sprintf("member_groups[%d].group_id must be at most %d characters", i, memberGroupIDMaxLen))
 			default:
 				key := canonicalGroupID(id)
@@ -106,8 +107,14 @@ func validateMemberGroups(ctx context.Context, list types.List) []string {
 				}
 			}
 		}
-		if !g.Label.IsUnknown() && !g.Label.IsNull() && len(g.Label.ValueString()) > memberGroupLabelMaxLen {
-			msgs = append(msgs, fmt.Sprintf("member_groups[%d].label must be at most %d characters", i, memberGroupLabelMaxLen))
+		if !g.Label.IsUnknown() && !g.Label.IsNull() {
+			// The gateway trims labels and stores a blank one as absent, so an
+			// untrimmed label would come back different from the plan.
+			if l := g.Label.ValueString(); l != strings.TrimSpace(l) {
+				msgs = append(msgs, fmt.Sprintf("member_groups[%d].label must not start or end with whitespace (omit it or use \"\" for no label)", i))
+			} else if utf8.RuneCountInString(l) > memberGroupLabelMaxLen {
+				msgs = append(msgs, fmt.Sprintf("member_groups[%d].label must be at most %d characters", i, memberGroupLabelMaxLen))
+			}
 		}
 		if !g.Priority.IsUnknown() && !g.Priority.IsNull() {
 			if p := g.Priority.ValueInt64(); p < memberGroupPriorityMin || p > memberGroupPriorityMax {
@@ -155,10 +162,18 @@ func memberGroupEntry(priorID, priorLabel types.String, a *memberGroupAPI) membe
 	switch {
 	case a.Label != nil && *a.Label != "":
 		label = types.StringValue(*a.Label)
-	case !priorLabel.IsNull() && !priorLabel.IsUnknown() && priorLabel.ValueString() == "":
-		// An explicit "" in the config clears the label; keep it so the result
-		// matches the plan.
-		label = priorLabel
+	}
+	// The gateway trims a label and stores a blank one as absent. Keep the
+	// planned spelling when it trims to what the gateway holds (this covers an
+	// explicit "" and a label that only became known at apply time).
+	if !priorLabel.IsNull() && !priorLabel.IsUnknown() {
+		apiLabel := ""
+		if a.Label != nil {
+			apiLabel = *a.Label
+		}
+		if strings.TrimSpace(priorLabel.ValueString()) == apiLabel {
+			label = priorLabel
+		}
 	}
 	prio := a.Priority
 	if prio == 0 {

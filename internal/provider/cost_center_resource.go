@@ -132,8 +132,9 @@ func (r *costCenterResource) ValidateConfig(ctx context.Context, req resource.Va
 		resp.Diagnostics.AddAttributeError(path.Root("model_access"), "Invalid model_access", msg)
 	}
 	var mg types.List
-	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("member_groups"), &mg)...)
-	if resp.Diagnostics.HasError() {
+	mgDiags := req.Config.GetAttribute(ctx, path.Root("member_groups"), &mg)
+	resp.Diagnostics.Append(mgDiags...)
+	if mgDiags.HasError() {
 		return
 	}
 	for _, msg := range validateMemberGroups(ctx, mg) {
@@ -240,7 +241,7 @@ func (r *costCenterResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			},
 			"member_groups": schema.ListNestedAttribute{
 				Optional:    true,
-				Description: "Groups whose members become members of this cost center (gateway >= 1.26.1; writing needs a role with Costs write). A group is an Entra group object id or an OIDC group name. At most 50 entries, no group twice. Omitted = Terraform does not manage the groups: nothing is sent and nothing is read back, so groups set in the dashboard stay; removing the attribute later does NOT clear them on the gateway. `member_groups = []` is managed and empty: it clears every group. When set, Terraform is authoritative for every field of every entry. The gateway stores a group id trimmed, and a GUID lowercased; the spelling in your configuration is kept in state. The Org cost center, the unknown-spend cost center and agent cost centers take no groups (the gateway answers 400).",
+				Description: "Groups whose members become members of this cost center (gateway >= 1.26.1; writing needs a role with Costs write). A group is an Entra group object id or an OIDC group name. At most 50 entries, no group twice. Omitted = Terraform does not manage the groups: nothing is sent and nothing is read back, so groups set in the dashboard stay; removing the attribute later does NOT clear them on the gateway. `member_groups = []` is managed and empty: it clears every group. When set, Terraform is authoritative for every field of every entry. The gateway stores a group id trimmed, and a GUID lowercased; the spelling in your configuration is kept in state. The Org cost center, the unknown-spend cost center and agent cost centers take no groups (the gateway answers 400). Adding member_groups to an existing resource that was not imported replaces the groups the gateway holds, and the first plan shows only additions: run `terraform import` first or check the dashboard.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"group_id": schema.StringAttribute{
@@ -249,7 +250,7 @@ func (r *costCenterResource) Schema(_ context.Context, _ resource.SchemaRequest,
 						},
 						"label": schema.StringAttribute{
 							Optional:    true,
-							Description: "Display label, at most 200 characters. Omitted = no label (a label set in the dashboard is cleared).",
+							Description: "Display label, at most 200 characters, no leading or trailing whitespace (the gateway trims labels). Omitted = no label (a label set in the dashboard is cleared).",
 						},
 						"priority": schema.Int64Attribute{
 							Optional:    true,
@@ -587,11 +588,20 @@ func (r *costCenterResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 	plan.ID = state.ID
-	if len(plan.MemberGroups) > 0 && len(out.MemberGroups) == 0 {
+	oldGateway := len(plan.MemberGroups) > 0 && len(out.MemberGroups) == 0
+	if oldGateway {
+		// The PATCH already applied the other fields. Record them, but keep the
+		// groups as stored so state does not claim what the gateway ignored.
+		plan.MemberGroups = state.MemberGroups
+	}
+	r.apply(&plan, &out, optString(plan.Currency))
+	if oldGateway {
+		// Sub-limits are skipped on purpose: the update failed, so the next
+		// apply (planned against this state) reconciles them.
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 		resp.Diagnostics.AddError("Update cost center failed", memberGroupsNeedGateway)
 		return
 	}
-	r.apply(&plan, &out, optString(plan.Currency))
 	// Only reconcile sub-limits when this resource declares some (mirrors Create).
 	// An empty/absent `sub_limits` means "not Terraform-managed" — the sub-limits
 	// are owned by gateway-config.yaml (reconciled on boot), so we must NOT treat
@@ -618,6 +628,9 @@ func (r *costCenterResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 func (r *costCenterResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	// Managed-but-empty, so the Read that follows reflects the gateway's groups
+	// instead of hiding them (null would mean "not managed").
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("member_groups"), []memberGroupModel{})...)
 }
 
 // subLimitsFromAPI converts the server sub-limit list to the model slice used
