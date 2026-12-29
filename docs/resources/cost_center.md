@@ -136,3 +136,11 @@ Caps (`monthly_cap`, `weekly_cap`, `daily_cap`) are clearable:
 - `"50.00"` → capped at that decimal value
 
 On update, the provider always sends an explicit `null` for cleared caps so the gateway's double-option PATCH path removes them. Do NOT set `UseStateForUnknown` on cap attributes — they must be clearable.
+
+## Import
+
+```shell
+terraform import aigateway_cost_center.example <cost-center-id>
+```
+
+An import reads the cost center's member groups into state. If the configuration has no `member_groups`, the first plan after the import shows `member_groups = [...] -> null` once. That update sends nothing, and the groups stay on the gateway. Omitting `member_groups` means Terraform does not manage them.

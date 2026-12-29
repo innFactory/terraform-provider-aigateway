@@ -413,9 +413,10 @@ func TestCostCenterValidateConfigMemberGroups(t *testing.T) {
 	}
 }
 
-// The gateway trims labels (and stores a blank one as absent). A label that
-// reaches apply untrimmed (e.g. known only at apply time) must not make the
-// result differ from the plan.
+// The gateway trims labels (and stores a blank one as absent). Terraform
+// re-runs ValidateConfig with the known value at apply, so an untrimmed label
+// is refused before any request in practice; this guards the reflection helper
+// as a backstop, so that such a label never makes the result differ from the plan.
 func TestCostCenterMemberGroupsUntrimmedLabelAtApply(t *testing.T) {
 	gw := &fakeGateway{}
 	r := ccTestServer(t, gw.handler(t))
