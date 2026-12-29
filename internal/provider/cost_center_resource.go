@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -29,20 +30,21 @@ func newCostCenterResource() resource.Resource {
 }
 
 type costCenterResourceModel struct {
-	ID              types.String      `tfsdk:"id"`
-	Name            types.String      `tfsdk:"name"`
-	Currency        types.String      `tfsdk:"currency"`
-	Description     types.String      `tfsdk:"description"`
-	IsOrg           types.Bool        `tfsdk:"is_org"`
-	Mode            types.String      `tfsdk:"mode"`
-	MonthlyCap      types.String      `tfsdk:"monthly_cap"`
-	WeeklyCap       types.String      `tfsdk:"weekly_cap"`
-	DailyCap        types.String      `tfsdk:"daily_cap"`
-	AutoAddNewUsers types.Bool        `tfsdk:"auto_add_new_users"`
-	AgentID         types.String      `tfsdk:"agent_id"`
-	FallbackChain   types.List        `tfsdk:"fallback_chain"`
-	SubLimits       []subLimitModel   `tfsdk:"sub_limits"`
-	ModelAccess     *modelAccessModel `tfsdk:"model_access"`
+	ID              types.String       `tfsdk:"id"`
+	Name            types.String       `tfsdk:"name"`
+	Currency        types.String       `tfsdk:"currency"`
+	Description     types.String       `tfsdk:"description"`
+	IsOrg           types.Bool         `tfsdk:"is_org"`
+	Mode            types.String       `tfsdk:"mode"`
+	MonthlyCap      types.String       `tfsdk:"monthly_cap"`
+	WeeklyCap       types.String       `tfsdk:"weekly_cap"`
+	DailyCap        types.String       `tfsdk:"daily_cap"`
+	AutoAddNewUsers types.Bool         `tfsdk:"auto_add_new_users"`
+	AgentID         types.String       `tfsdk:"agent_id"`
+	FallbackChain   types.List         `tfsdk:"fallback_chain"`
+	SubLimits       []subLimitModel    `tfsdk:"sub_limits"`
+	ModelAccess     *modelAccessModel  `tfsdk:"model_access"`
+	MemberGroups    []memberGroupModel `tfsdk:"member_groups"`
 }
 
 // modelAccessModel is the per-cost-center model allowlist (gateway >= 1.17.2).
@@ -128,6 +130,15 @@ func (r *costCenterResource) ValidateConfig(ctx context.Context, req resource.Va
 	}
 	if msg := validateModelAccess(ctx, ma); msg != "" {
 		resp.Diagnostics.AddAttributeError(path.Root("model_access"), "Invalid model_access", msg)
+	}
+	var mg types.List
+	mgDiags := req.Config.GetAttribute(ctx, path.Root("member_groups"), &mg)
+	resp.Diagnostics.Append(mgDiags...)
+	if mgDiags.HasError() {
+		return
+	}
+	for _, msg := range validateMemberGroups(ctx, mg) {
+		resp.Diagnostics.AddAttributeError(path.Root("member_groups"), "Invalid member_groups", msg)
 	}
 }
 
@@ -228,6 +239,28 @@ func (r *costCenterResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					},
 				},
 			},
+			"member_groups": schema.ListNestedAttribute{
+				Optional:    true,
+				Description: "Groups whose members become members of this cost center (gateway >= 1.26.1; writing needs a role with Costs write). A group is an Entra group object id or an OIDC group name. At most 50 entries, no group twice. Omitted = Terraform does not manage the groups: nothing is sent and nothing is read back, so groups set in the dashboard stay; removing the attribute later does NOT clear them on the gateway. `member_groups = []` is managed and empty: it clears every group. When set, Terraform is authoritative for every field of every entry. The gateway stores a group id trimmed, and a GUID lowercased; the spelling in your configuration is kept in state. The Org cost center, the unknown-spend cost center and agent cost centers take no groups (the gateway answers 400). Adding member_groups to an existing resource that was not imported replaces the groups the gateway holds, and the first plan shows only additions: run `terraform import` first or check the dashboard.",
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"group_id": schema.StringAttribute{
+							Required:    true,
+							Description: "Entra group object id (GUID) or OIDC group name/path (e.g. `/cenodia-owners`, case kept). At most 256 characters, no leading or trailing whitespace.",
+						},
+						"label": schema.StringAttribute{
+							Optional:    true,
+							Description: "Display label, at most 200 characters, no leading or trailing whitespace (the gateway trims labels). Omitted = no label (a label set in the dashboard is cleared).",
+						},
+						"priority": schema.Int64Attribute{
+							Optional:    true,
+							Computed:    true,
+							Default:     int64default.StaticInt64(memberGroupDefaultPrio),
+							Description: "1 to 1000, default 100. When a person is in several of the groups, the lowest number wins.",
+						},
+					},
+				},
+			},
 			"sub_limits": schema.ListNestedAttribute{
 				Optional:    true,
 				Description: "Fine-grained caps within this budget, scoped to a provider/model/alias/router. Server sub-limits are reflected into state on Read, so out-of-band changes surface as drift in `terraform plan` and are self-healed (reverted to the Terraform-desired config) on the next apply.",
@@ -284,6 +317,8 @@ type costCenterCreateBody struct {
 	AutoAddNewUsers *bool            `json:"autoAddNewUsers,omitempty"`
 	FallbackChain   []string         `json:"fallbackChain,omitempty"`
 	ModelAccess     *modelAccessBody `json:"modelAccess,omitempty"`
+	// nil = absent (not managed); a pointer to an empty slice serialises as [].
+	MemberGroups *[]memberGroupBody `json:"memberGroups,omitempty"`
 }
 
 // costCenterUpdateBody: caps are NON-omitempty pointers so a nil pointer
@@ -302,6 +337,8 @@ type costCenterUpdateBody struct {
 	// Absent = unchanged on the gateway. This body never sends null: removing
 	// model_access from the config does not clear it (not managed).
 	ModelAccess *modelAccessBody `json:"modelAccess,omitempty"`
+	// Absent = unchanged; [] clears. Never null.
+	MemberGroups *[]memberGroupBody `json:"memberGroups,omitempty"`
 }
 
 type costCenterAPI struct {
@@ -319,6 +356,7 @@ type costCenterAPI struct {
 	IsOrg           bool             `json:"isOrg"`
 	SubLimits       []subLimitAPI    `json:"subLimits"`
 	ModelAccess     *modelAccessBody `json:"modelAccess"`
+	MemberGroups    []memberGroupAPI `json:"memberGroups"`
 }
 
 type subLimitScopeBody struct {
@@ -471,13 +509,23 @@ func (r *costCenterResource) Create(ctx context.Context, req resource.CreateRequ
 		AutoAddNewUsers: boolPtr(plan.AutoAddNewUsers),
 		FallbackChain:   listOrNil(ctx, plan.FallbackChain),
 		ModelAccess:     modelAccessBodyOf(ctx, plan.ModelAccess),
+		MemberGroups:    memberGroupsBodyOf(plan.MemberGroups),
 	}
 	var out costCenterAPI
 	if err := r.client.do(ctx, "POST", "/api/v1/admin/budgets", nil, body, &out); err != nil {
 		resp.Diagnostics.AddError("Create cost center failed", err.Error())
 		return
 	}
+	oldGateway := len(plan.MemberGroups) > 0 && len(out.MemberGroups) == 0
 	r.apply(&plan, &out, currency)
+	if oldGateway {
+		// The budget exists now; keep it in state (tainted by the error) so the
+		// next apply does not collide with it on the unique name.
+		plan.MemberGroups = nil
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+		resp.Diagnostics.AddError("Create cost center failed", memberGroupsNeedGateway)
+		return
+	}
 	if len(plan.SubLimits) > 0 {
 		if err := r.reconcileSubLimits(ctx, out.ID, plan.SubLimits); err != nil {
 			resp.Diagnostics.AddError("Reconcile cost center sub-limits failed", err.Error())
@@ -532,6 +580,7 @@ func (r *costCenterResource) Update(ctx context.Context, req resource.UpdateRequ
 		AutoAddNewUsers: boolPtr(plan.AutoAddNewUsers),
 		FallbackChain:   listOrNil(ctx, plan.FallbackChain),
 		ModelAccess:     modelAccessBodyOf(ctx, plan.ModelAccess),
+		MemberGroups:    memberGroupsBodyOf(plan.MemberGroups),
 	}
 	var out costCenterAPI
 	if err := r.client.do(ctx, "PATCH", "/api/v1/admin/budgets/"+state.ID.ValueString(), nil, body, &out); err != nil {
@@ -539,7 +588,20 @@ func (r *costCenterResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 	plan.ID = state.ID
+	oldGateway := len(plan.MemberGroups) > 0 && len(out.MemberGroups) == 0
+	if oldGateway {
+		// The PATCH already applied the other fields. Record them, but keep the
+		// groups as stored so state does not claim what the gateway ignored.
+		plan.MemberGroups = state.MemberGroups
+	}
 	r.apply(&plan, &out, optString(plan.Currency))
+	if oldGateway {
+		// Sub-limits are skipped on purpose: the update failed, so the next
+		// apply (planned against this state) reconciles them.
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+		resp.Diagnostics.AddError("Update cost center failed", memberGroupsNeedGateway)
+		return
+	}
 	// Only reconcile sub-limits when this resource declares some (mirrors Create).
 	// An empty/absent `sub_limits` means "not Terraform-managed" — the sub-limits
 	// are owned by gateway-config.yaml (reconciled on boot), so we must NOT treat
@@ -566,6 +628,9 @@ func (r *costCenterResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 func (r *costCenterResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	// Managed-but-empty, so the Read that follows reflects the gateway's groups
+	// instead of hiding them (null would mean "not managed").
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("member_groups"), []memberGroupModel{})...)
 }
 
 // subLimitsFromAPI converts the server sub-limit list to the model slice used
@@ -657,6 +722,12 @@ func (r *costCenterResource) apply(m *costCenterResourceModel, a *costCenterAPI,
 		} else {
 			m.ModelAccess = nil
 		}
+	}
+	// member_groups is Optional-only: reflect only when this resource manages it
+	// (the model carries a list, possibly empty). Unmanaged stays null so groups
+	// set in the dashboard are no perpetual diff.
+	if m.MemberGroups != nil {
+		m.MemberGroups = memberGroupsFromAPI(m.MemberGroups, a.MemberGroups)
 	}
 	// fallback_chain is Optional-only and NOT reflected here (leave the configured
 	// value) — the gateway stores it but reflecting an empty server list onto a
